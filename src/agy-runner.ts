@@ -268,6 +268,20 @@ export function normalizeUsage(value: unknown): Usage | null {
   return Object.keys(usage).length ? usage : null;
 }
 
+export function hasSubagentInProgressMarker(text: string): boolean {
+  const lines = text.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return false;
+  return /^(?:status:\s*)?\[SUBAGENT_IN_PROGRESS\]$/i.test(lines[lines.length - 1]);
+}
+
+export function isSubagentDoneMarker(text: string): boolean {
+  return /^\s*\[SUBAGENT_DONE\]\s*$/i.test(text);
+}
+
+export function stripSubagentInProgressMarker(text: string): string {
+  return text.replace(/(?:^|\r?\n)\s*(?:status:\s*)?\[SUBAGENT_IN_PROGRESS\]\s*$/i, "").trim();
+}
+
 export function isWaitingResponseText(text: string): boolean {
   if (!text) return false;
   return /\b(wait|waiting|waits|suspends?|suspending|background|in progress|proceeding|standby|stand-by|poll|polling|subagent.*launch|invok.*subagent|delegat.*subagent)\b/i.test(text);
@@ -332,8 +346,8 @@ export function parseStreamOutput(stdout: string): AgyResult {
         const args = asRecord(tool?.parameters) || asRecord(tool?.args) || asRecord(tool?.input) || {};
         const subagents = Array.isArray(args.Subagents) ? args.Subagents : (Array.isArray(args.subagents) ? args.subagents : []);
         const first = asRecord(subagents[0]);
-        subagentRole ||= stringValue(first?.Role) || stringValue(first?.role);
-        subagentName ||= stringValue(first?.TypeName) || stringValue(first?.typeName) || stringValue(first?.name);
+        subagentRole ||= stringValue(first?.Role) || stringValue(first?.role) || stringValue(args.Role) || stringValue(args.role);
+        subagentName ||= stringValue(first?.TypeName) || stringValue(first?.typeName) || stringValue(first?.name) || stringValue(args.TypeName) || stringValue(args.typeName) || stringValue(args.name);
       }
       if (typeof stepType === "string" && /subagent|delegate/i.test(stepType)) {
         hasInvokedSubagent = true;
@@ -422,8 +436,8 @@ export function parseStreamOutput(stdout: string): AgyResult {
   const resolvedText = finalCleanText || (hasEncounteredToolCall && lastTurnText) || streamedResponse.trim() || (executionError ? `AGY could not complete the request.\n\n${executionError}` : "AGY returned no output.");
 
   const isWaitingTurn =
-    resolvedText.includes("[SUBAGENT_IN_PROGRESS]") ||
-    (hasInvokedSubagent && !hasReceivedSubagentResponse && isWaitingResponseText(resolvedText)) ||
+    hasSubagentInProgressMarker(resolvedText) ||
+    (hasInvokedSubagent && !hasReceivedSubagentResponse) ||
     (isWaitingResponseText(resolvedText) && resolvedText.length < 500);
 
   const subagentState = hasInvokedSubagent || isWaitingTurn ? {
@@ -462,7 +476,16 @@ export function formatStepUpdate(stepUpdate: Record<string, unknown> | undefined
     if (toolName === "invoke_subagent") {
       const subagents = Array.isArray(args.Subagents) ? args.Subagents : (Array.isArray(args.subagents) ? args.subagents : []);
       const first = asRecord(subagents[0]);
-      const role = stringValue(first?.Role) || stringValue(first?.role) || stringValue(first?.TypeName) || stringValue(first?.typeName) || summary;
+      const role =
+        stringValue(first?.Role) ||
+        stringValue(first?.role) ||
+        stringValue(first?.TypeName) ||
+        stringValue(first?.typeName) ||
+        stringValue(args.Role) ||
+        stringValue(args.role) ||
+        stringValue(args.TypeName) ||
+        stringValue(args.typeName) ||
+        summary;
       return role ? `🤖 Delegating to: ${role}` : "🤖 Delegating to subagent...";
     }
 

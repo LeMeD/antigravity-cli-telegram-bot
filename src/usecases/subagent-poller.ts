@@ -4,7 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import type { AppContext } from "../context.js";
 import { controllerKey } from "../context.js";
-import { isWaitingResponseText, runAgy } from "../agy-runner.js";
+import {
+  hasSubagentInProgressMarker,
+  isSubagentDoneMarker,
+  isWaitingResponseText,
+  runAgy,
+  stripSubagentInProgressMarker,
+} from "../agy-runner.js";
 import { settingsFor } from "../domain/settings.js";
 import { addUsage, formatTokenCount } from "../domain/usage-math.js";
 import { buildTelemetryQuoteBlock } from "../domain/telemetry.js";
@@ -18,7 +24,11 @@ import { detectAndSendGeneratedImages } from "./image-detection.js";
 import type { AgyResult, ChatId, SessionSettings } from "../types.js";
 
 export const PROBE_PROMPT =
-  "Please check if the delegated subagent has completed its task. If the results are ready, formulate and provide the complete final response and synthesis for the user. If the subagent is still working and results are not ready yet, reply strictly with '[SUBAGENT_IN_PROGRESS]'.";
+  "Check your delegated background subagents. " +
+  "If one or more subagents have completed, formulate and deliver their results cleanly for the user. " +
+  "If other delegated subagents are STILL running after delivering partial results, append '[SUBAGENT_IN_PROGRESS]' on its own final line so polling continues. " +
+  "If no subagent has finished yet, reply strictly with '[SUBAGENT_IN_PROGRESS]'. " +
+  "If all delegated subagent results were already delivered to the user in a previous turn and nothing remains pending, reply strictly with '[SUBAGENT_DONE]'.";
 
 export const DEFAULT_POLL_INTERVALS_MS = [10_000, 15_000, 15_000, 20_000, 20_000, 30_000];
 export const DEFAULT_MAX_POLL_DURATION_MS = 300_000; // 5 minutes
@@ -79,7 +89,7 @@ export function checkForSubagentMessages(dbPath: string, conversationId: string)
 export function isStillWaitingTurn(result: AgyResult): boolean {
   if (result.subagentState?.isWaitingTurn) return true;
   const clean = result.text.trim();
-  if (clean.includes("[SUBAGENT_IN_PROGRESS]")) return true;
+  if (hasSubagentInProgressMarker(clean)) return true;
   if (isWaitingResponseText(clean) && clean.length < 500) return true;
   return false;
 }
@@ -142,6 +152,13 @@ export class SubagentPoller {
 
           if (controller.signal.aborted) break;
 
+          // Avoid colliding with active or queued user messages on the same conversation.
+          await this.waitForChatIdle(context, params.chatId, controller.signal);
+          if (controller.signal.aborted) break;
+
+          const activeConvId = context.state.session(params.chatId)?.conversationId;
+          if (activeConvId && activeConvId !== params.conversationId) break;
+
           attempt++;
 
           try {
@@ -162,10 +179,21 @@ export class SubagentPoller {
 
             if (controller.signal.aborted) break;
 
-            const stillWaiting = isStillWaitingTurn(probeResult);
-            if (!stillWaiting && probeResult.text && probeResult.text.trim()) {
+            if (isSubagentDoneMarker(probeResult.text)) {
               completedSuccessfully = true;
-              await this.deliverFinalResponse(context, params, probeResult);
+              break;
+            }
+
+            const hasTrailingMarker = hasSubagentInProgressMarker(probeResult.text);
+            const strippedText = stripSubagentInProgressMarker(probeResult.text);
+            const stillWaiting = isStillWaitingTurn(probeResult);
+
+            if (hasTrailingMarker && strippedText.length > 0 && !isWaitingResponseText(strippedText)) {
+              await this.deliverFinalResponse(context, params, { ...probeResult, text: strippedText });
+              attempt = 0;
+            } else if (!stillWaiting && strippedText.length > 0) {
+              completedSuccessfully = true;
+              await this.deliverFinalResponse(context, params, { ...probeResult, text: strippedText });
               break;
             }
 
@@ -225,6 +253,30 @@ export class SubagentPoller {
    */
   public isPolling(chatId: ChatId): boolean {
     return this.activePolls.has(String(chatId));
+  }
+
+  /**
+   * Waits until the chat queue has no active or pending user jobs so probes do not collide.
+   */
+  private async waitForChatIdle(
+    context: AppContext,
+    chatId: ChatId,
+    signal: AbortSignal
+  ): Promise<void> {
+    while (!signal.aborted) {
+      const status = context.queue?.statusForChat(chatId);
+      if (!status?.active && (status?.queued ?? 0) === 0) return;
+
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 500);
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
   }
 
   /**
@@ -350,7 +402,7 @@ export class SubagentPoller {
     }
 
     // Clean any residual prompt artifacts from final text
-    let cleanText = result.text.replace(/\[SUBAGENT_IN_PROGRESS\]/g, "").trim();
+    let cleanText = stripSubagentInProgressMarker(result.text);
 
     const telemetryMode =
       params.settings.telemetryPostPrompt || context.config.telegram.telemetryPostPrompt || "message";

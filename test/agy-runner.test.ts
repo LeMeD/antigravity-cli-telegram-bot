@@ -1,6 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildArgs, extractConversationId, formatStepUpdate, isWaitingResponseText, normalizeUsage, parseCommandArgs, parseStreamOutput, runAgyCommand, validateCustomArgs } from "../src/agy-runner.js";
+import {
+  buildArgs,
+  extractConversationId,
+  formatStepUpdate,
+  hasSubagentInProgressMarker,
+  isSubagentDoneMarker,
+  isWaitingResponseText,
+  normalizeUsage,
+  parseCommandArgs,
+  parseStreamOutput,
+  runAgyCommand,
+  stripSubagentInProgressMarker,
+  validateCustomArgs,
+} from "../src/agy-runner.js";
 import type { AgyConfig } from "../src/types.js";
 
 const config: AgyConfig = { timeoutMs: 60000, project: "project", mode: "plan", model: "model", effort: "high", sandbox: true, allowSandboxDisable: false, allowDangerouslySkipPermissions: false, allowedModels: [], bin: "agy", workspace: "/tmp" , maxOutputBytes: 2000000 };
@@ -320,6 +333,73 @@ test("isWaitingResponseText accurately recognizes interim waiting messages", () 
   assert.equal(isWaitingResponseText("Waiting for subagent completion."), true);
   assert.equal(isWaitingResponseText("Here is the final answer: All tests pass."), false);
   assert.equal(isWaitingResponseText(""), false);
+});
+
+test("supports flat invoke_subagent args, French short acks, and strict marker matching", () => {
+  const stdout = [
+    JSON.stringify({ event: "init", conversation_id: "conv-flat", init: { model: "gemini-helium-medium" } }),
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        step_index: 1,
+        step_type: "tool",
+        tool_info: {
+          name: "invoke_subagent",
+          parameters: { TypeName: "self", Role: "Mail Analyst" },
+        },
+      },
+    }),
+    JSON.stringify({ event: "step_update", step_update: { step_index: 2, step_type: "agent_response", text_delta: "C'est lancé en arrière-plan. Je reste disponible." } }),
+    JSON.stringify({
+      event: "result",
+      result: {
+        conversation_id: "conv-flat",
+        status: "SUCCESS",
+        response: "C'est lancé en arrière-plan. Je reste disponible.",
+      },
+    }),
+  ].join("\n");
+  const parsed = parseStreamOutput(stdout);
+  assert.equal(parsed.subagentState?.hasInvokedSubagent, true);
+  assert.equal(parsed.subagentState?.subagentRole, "Mail Analyst");
+  assert.equal(parsed.subagentState?.subagentName, "self");
+  assert.equal(parsed.subagentState?.isWaitingTurn, true);
+
+  assert.equal(
+    formatStepUpdate({
+      tool_info: {
+        name: "invoke_subagent",
+        parameters: { TypeName: "self", Role: "Calendar Checker" },
+      },
+    }),
+    "🤖 Delegating to: Calendar Checker"
+  );
+
+  // Prose mentioning the marker mid-sentence must NOT trigger polling
+  const proseStdout = [
+    JSON.stringify({ event: "init", conversation_id: "conv-prose" }),
+    JSON.stringify({
+      event: "result",
+      result: {
+        conversation_id: "conv-prose",
+        status: "SUCCESS",
+        response: "Terminer par `[SUBAGENT_IN_PROGRESS]` sur sa propre ligne permet de continuer le suivi.",
+      },
+    }),
+  ].join("\n");
+  const proseParsed = parseStreamOutput(proseStdout);
+  assert.equal(proseParsed.subagentState, undefined);
+
+  assert.equal(hasSubagentInProgressMarker("[SUBAGENT_IN_PROGRESS]"), true);
+  assert.equal(hasSubagentInProgressMarker("Status: [SUBAGENT_IN_PROGRESS]"), true);
+  assert.equal(hasSubagentInProgressMarker("Premier résultat prêt.\n\n[SUBAGENT_IN_PROGRESS]"), true);
+  assert.equal(hasSubagentInProgressMarker("Mention de [SUBAGENT_IN_PROGRESS] au milieu."), false);
+  assert.equal(isSubagentDoneMarker("[SUBAGENT_DONE]"), true);
+  assert.equal(isSubagentDoneMarker("Texte [SUBAGENT_DONE]"), false);
+  assert.equal(
+    stripSubagentInProgressMarker("Premier résultat prêt.\n\n[SUBAGENT_IN_PROGRESS]"),
+    "Premier résultat prêt."
+  );
 });
 
 test("runAgy retries once without --effort on effort conflict error and skips retry on unrelated failures", async () => {

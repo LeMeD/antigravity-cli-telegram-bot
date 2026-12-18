@@ -8,6 +8,11 @@ import {
   isStillWaitingTurn,
   SubagentPoller,
 } from "../src/usecases/subagent-poller.js";
+import {
+  hasSubagentInProgressMarker,
+  isSubagentDoneMarker,
+  stripSubagentInProgressMarker,
+} from "../src/agy-runner.js";
 import { findReferencedMediaFiles } from "../src/telegram.js";
 import { didExecuteImageGeneration } from "../src/usecases/image-detection.js";
 import type { AgyResult } from "../src/types.js";
@@ -105,6 +110,28 @@ test("isStillWaitingTurn returns false for finalized synthesized response", () =
     },
   };
   assert.equal(isStillWaitingTurn(doneResult), false);
+});
+
+test("isStillWaitingTurn ignores prose mentions of [SUBAGENT_IN_PROGRESS] and handles incremental markers", () => {
+  const proseResult: AgyResult = {
+    text: "Plan validé : si un autre sous-agent tourne, répondre `[SUBAGENT_IN_PROGRESS]` en fin de message.",
+    intermediateText: null,
+    parsed: null,
+    events: [],
+    conversationId: "conv-1",
+    model: "gemini-helium-medium",
+    usage: null,
+    durationMs: 1000,
+    numTurns: 1,
+    toolCalls: 0,
+    status: "SUCCESS",
+  };
+  assert.equal(isStillWaitingTurn(proseResult), false);
+
+  const partialResult = "Résumé des mails prêt.\n\n[SUBAGENT_IN_PROGRESS]";
+  assert.equal(hasSubagentInProgressMarker(partialResult), true);
+  assert.equal(stripSubagentInProgressMarker(partialResult), "Résumé des mails prêt.");
+  assert.equal(isSubagentDoneMarker("  [SUBAGENT_DONE]  "), true);
 });
 
 test("SubagentPoller tracks, checks, and cancels active polling per chat", () => {
